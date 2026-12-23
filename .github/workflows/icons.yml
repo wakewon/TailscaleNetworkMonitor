@@ -1,0 +1,45 @@
+name: Build macOS icons
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'AppIcon.icon/**'
+      - '.github/workflows/icons.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  icons:
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile the layered icon and legacy fallback
+        run: |
+          xcodebuild -version
+          mkdir -p build/Resources
+          xcrun actool "$PWD/AppIcon.icon" --compile "$PWD/build/Resources" \
+            --platform macosx --target-device mac --minimum-deployment-target 14.4 \
+            --app-icon AppIcon --output-partial-info-plist "$PWD/build/IconInfo.plist" \
+            --output-format human-readable-text --notices --warnings --errors
+          plutil -p build/IconInfo.plist
+          test -s build/Resources/Assets.car
+          test -s build/Resources/AppIcon.icns
+      - name: Render macOS previews
+        run: |
+          tool="$(dirname "$(xcode-select -p)")/Applications/Icon Composer.app/Contents/Executables/ictool"
+          mkdir -p build/Previews
+          for appearance in Default Dark ClearLight ClearDark TintedLight TintedDark; do
+            "$tool" "$PWD/AppIcon.icon" --export-image --platform macOS \
+              --rendition "$appearance" --width 512 --height 512 --scale 1 \
+              --output-file "$PWD/build/Previews/$appearance.png"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macOS-icons
+          path: build/
+          if-no-files-found: error
