@@ -1,0 +1,30 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.12549,0.15686,0.22745,1.00000",
+      "srgb:0.02353,0.03529,0.07451,1.00000"
+    ]
+  },
+  "groups": [
+    {
+      "name": "Route",
+      "layers": [
+        {
+          "name": "01-Route",
+          "image-name": "01-Route.svg",
+          "glass": true,
+          "fill": {
+            "linear-gradient": [
+              "srgb:0.99216,0.99608,1.00000,1.00000",
+              "srgb:0.78431,0.81569,0.87843,1.00000"
+            ]
+          }
+        }
+      ],
+      "specular": true,
+      "shadow": { "kind": "neutral", "opacity": 0.35 },
+      "translucency": { "enabled": true, "value": 0.12 }
+    }
+  ],
+  "supported-platforms": { "squares": "shared" }
+}

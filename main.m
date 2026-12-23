@@ -6,6 +6,7 @@
 //     订阅失败只会让反应变慢，不影响结果。
 
 #import <Cocoa/Cocoa.h>
+#import "MonitorUI.h"
 #import <netinet/in.h>
 #import <netinet/tcp.h>
 #import <sys/socket.h>
@@ -147,47 +148,18 @@ typedef struct { NSInteger of[PathCount], total; } Counts;
 
 static const CGFloat kGlyphSize = 18;
 
-/// 直连是两点一线；UDP 中继多经过一个节点；DERP 是一朵云。坐标对齐整像素，在 1x 屏幕上也清晰。
-static void DrawGlyph(Path path, CGFloat x) {
-    NSBezierPath *fill = NSBezierPath.bezierPath, *line = NSBezierPath.bezierPath;
-    void (^circle)(CGFloat, CGFloat, CGFloat) = ^(CGFloat cx, CGFloat cy, CGFloat r) {
-        [fill appendBezierPathWithOvalInRect:NSMakeRect(x + cx - r, cy - r, 2 * r, 2 * r)];
-    };
-    switch (path) {
-        case PathDirect:
-            circle(3, 9, 3);
-            circle(15, 9, 3);
-            [line moveToPoint:NSMakePoint(x + 3, 9)];
-            [line lineToPoint:NSMakePoint(x + 15, 9)];
-            break;
-        case PathPeerRelay:
-            circle(3, 4, 3);
-            circle(15, 4, 3);
-            circle(9, 14, 3);
-            [line moveToPoint:NSMakePoint(x + 3, 4)];
-            [line lineToPoint:NSMakePoint(x + 9, 14)];
-            [line lineToPoint:NSMakePoint(x + 15, 4)];
-            break;
-        default:
-            circle(4, 7, 4);
-            circle(9, 10, 5);
-            circle(14, 7, 4);
-            [fill appendBezierPathWithRect:NSMakeRect(x + 4, 3, 10, 5)];
-    }
-    line.lineWidth = 2;
-    [NSColor.blackColor set];
-    [fill fill];
-    [line stroke];
-}
-
 /// 依次排出每种路径的图标，总数多于一台时在图标后面写上台数。返回总宽度，draw 为 NO 时只量不画。
 static CGFloat LayOut(Counts counts, BOOL draw) {
+    if (!counts.total) {
+        if (draw) [RouteController drawGlyph:PathCount x:0];
+        return kGlyphSize;
+    }
     NSDictionary *style = @{ NSFontAttributeName : [NSFont systemFontOfSize:13 weight:NSFontWeightMedium] };
     CGFloat x = 0;
     for (Path path = 0; path < PathCount; path++) {
         if (!counts.of[path]) continue;
         if (x) x += 8;
-        if (draw) DrawGlyph(path, x);
+        if (draw) [RouteController drawGlyph:path x:x];
         x += kGlyphSize;
         if (counts.total < 2) continue;
         NSString *number = @(counts.of[path]).stringValue;
@@ -207,18 +179,33 @@ static NSImage *MakeImage(Counts counts) {
 
 #pragma mark - 菜单栏
 
-@interface Monitor : NSObject <NSMenuDelegate>
+@interface Monitor : NSObject <NSMenuDelegate, NSApplicationDelegate>
 @end
 
 @implementation Monitor {
     NSStatusItem *_item;
+    RouteController *_routes;
     NSArray<Peer *> *_peers;
+    NSString *_message; // 没有设备可列时的说明
     Counts _shown;
     dispatch_source_t _timer, _request, _bus;
+    double _requestStarted;
     double _due; // 下一次刷新的时间
 }
 
 - (void)start {
+    _routes = RouteController.new;
+    __weak Monitor *monitor = self;
+    _routes.visibilityChanged = ^{ [monitor updateVisibility]; };
+    // 从启动起复用同一个状态项，方便系统和菜单栏管理器记住它。
+    _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    _item.autosaveName = @"NetworkPath";
+    _item.menu = NSMenu.new;
+    _item.menu.delegate = self;
+    _item.menu.autoenablesItems = NO;
+    _item.button.accessibilityIdentifier = @"NetworkPath";
+    [self displayMessage:@"正在读取 Tailscale 状态…" counts:(Counts){0}];
+
     _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(_timer, ^{ @autoreleasepool { [self refresh]; } });
     [self refresh];
@@ -239,8 +226,13 @@ static NSImage *MakeImage(Counts counts) {
     [self refreshWithin:kIdleInterval]; // 先排好下一次，这次就算没有回应也不会停住
     if (!_bus) [self openBus];
 
-    if (_request) dispatch_source_cancel(_request);
+    if (_request) {
+        dispatch_source_cancel(_request);
+        // 事件可能提前触发重读，仅在上次请求真正超时时清空活动。
+        if (NSProcessInfo.processInfo.systemUptime - _requestStarted >= kIdleInterval) [self showStatus:nil];
+    }
     NSMutableData *response = NSMutableData.data;
+    _requestStarted = NSProcessInfo.processInfo.systemUptime;
     _request = LocalAPIGet(@"status", ^(NSData *chunk) {
         if (chunk) {
             [response appendData:chunk];
@@ -285,35 +277,87 @@ static NSImage *MakeImage(Counts counts) {
 
     Counts counts = { .total = _peers.count };
     for (Peer *peer in _peers) counts.of[peer.path]++;
-    if (!memcmp(&counts, &_shown, sizeof counts)) return;
-    _shown = counts;
-
-    if (!_item) { // 第一次有连接时才创建
-        _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-        _item.menu = NSMenu.new;
-        _item.menu.delegate = self;
-        _item.menu.autoenablesItems = NO; // 否则没有动作的设备行会变灰，看不清
+    NSString *message = nil;
+    if (!counts.total) {
+        NSString *state = status[@"BackendState"];
+        if ([state isEqual:@"Running"]) message = @"暂无活跃连接";
+        else if ([state isEqual:@"Stopped"]) message = @"Tailscale 已断开";
+        else if ([state isEqual:@"NeedsLogin"]) message = @"Tailscale 需要登录";
+        else if (state.length) message = [@"Tailscale · " stringByAppendingString:state];
+        else message = @"无法读取 Tailscale 状态";
     }
-    _item.visible = counts.total > 0;
-    if (!counts.total) return;
+    // 即使计数相同，也要让实时活动判断持续时间和刷新有效期。
+    [_routes updateDirect:counts.of[PathDirect] relay:counts.of[PathPeerRelay]
+                     derp:counts.of[PathDERP] message:message];
+    [self displayMessage:message counts:counts];
+}
+
+- (void)displayMessage:(NSString *)message counts:(Counts)counts {
+    if ((_message == message || [_message isEqual:message]) && !memcmp(&counts, &_shown, sizeof counts)) return;
+    _message = message;
+    _shown = counts;
 
     NSMutableArray *summary = NSMutableArray.array;
     for (Path path = 0; path < PathCount; path++) {
         if (counts.of[path]) [summary addObject:[NSString stringWithFormat:@"%@ %ld 台", PathName(path), counts.of[path]]];
     }
-    _item.button.image = MakeImage(counts);
-    _item.button.toolTip = [@"Tailscale：" stringByAppendingString:[summary componentsJoinedByString:@"，"]];
+    NSString *detail = message ?: [summary componentsJoinedByString:@"，"];
+    _item.button.toolTip = [NSString stringWithFormat:@"Tailscale 路径监控 · %@", detail];
     _item.button.accessibilityLabel = _item.button.toolTip;
+    NSImage *image = MakeImage(counts);
+    image.accessibilityDescription = _item.button.toolTip;
+    _item.button.image = image;
+    [self updateVisibility];
+}
+
+- (void)updateVisibility {
+    _item.visible = _shown.total > 0 || _routes.showIdle;
+}
+
+- (void)showSettings:(id)sender {
+    [_routes showSettings];
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+    if ([event paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem ||
+        [NSProcessInfo.processInfo.arguments containsObject:@"--background"]) return;
+    [_routes showSettings];
+}
+
+// 即使菜单栏被折叠或空闲时已隐藏，也能从访达或 Spotlight 重新打开设置。
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    [_routes showSettings];
+    return NO;
+}
+
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    for (NSURL *url in urls) {
+        if ([url.scheme isEqual:@"tnm-route"] && [url.host isEqual:@"settings"]) [_routes showSettings];
+    }
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    dispatch_source_cancel(_timer);
+    if (_bus) dispatch_source_cancel(_bus);
+    if (_request) dispatch_source_cancel(_request);
+    [_routes finish:^{ [sender replyToApplicationShouldTerminate:YES]; }];
+    return NSTerminateLater;
 }
 
 /// 打开菜单时才生成内容：每台设备一行，写明路径和地址。
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     [menu removeAllItems];
+    if (_message) {
+        NSMenuItem *row = [menu addItemWithTitle:@"Tailscale 路径监控" action:nil keyEquivalent:@""];
+        row.subtitle = _message;
+    }
     for (Peer *peer in _peers) {
         NSMenuItem *row = [menu addItemWithTitle:peer.name ?: @"?" action:nil keyEquivalent:@""];
         row.subtitle = [NSString stringWithFormat:@"%@ · %@", PathName(peer.path), peer.address];
     }
     [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"设置…" action:@selector(showSettings:) keyEquivalent:@","].target = self;
     [menu addItemWithTitle:@"退出" action:@selector(terminate:) keyEquivalent:@"q"];
 }
 
@@ -324,6 +368,7 @@ int main(void) {
         signal(SIGPIPE, SIG_IGN);
         Monitor *monitor = Monitor.new;
         [NSApplication sharedApplication];
+        NSApp.delegate = monitor;
         [monitor start];
         [NSApp run];
     }
